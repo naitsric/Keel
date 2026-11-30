@@ -16,7 +16,7 @@ use keel_store::{Attempt, Event, Retry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::localhost::{self, LocalhostAnswer};
+use crate::localhost::LocalhostAnswer;
 use crate::{Engine, Error, Inner, Result, failed_checks, is_trial, locked, runner, workflows};
 
 /// The most domains one step asks for at once.
@@ -562,10 +562,14 @@ impl Engine {
     /// stop runs. It answers nothing else: allowing the domain, opening localhost and going on
     /// without either stay the person's. Its event names the client, as `stop_by`'s does.
     pub fn stop_waiting_by(&self, attempt_id: &str, by: &str) -> Result<()> {
-        if localhost::waits(&self.inner.store.attempt(attempt_id)?) {
-            return self.answer_localhost_as(attempt_id, LocalhostAnswer::Stop, Some(by));
+        // Which of the two it waits for is read in each answer, under `advancing`. A wait for a
+        // domain can turn into one for localhost, never the other way, so that one goes first.
+        match self.answer_network_as(attempt_id, NetworkAnswer::Stop, Some(by)) {
+            Err(Error::InvalidState) => {
+                self.answer_localhost_as(attempt_id, LocalhostAnswer::Stop, Some(by))
+            }
+            answered => answered,
         }
-        self.answer_network_as(attempt_id, NetworkAnswer::Stop, Some(by))
     }
 
     fn answer_network_as(
@@ -666,7 +670,14 @@ impl Engine {
                     let events = store.events(attempt_id, 0)?;
                     let answered = events.iter().rev().find(|e| e.kind == "result");
                     let answered = answered.map(|e| &e.data["structuredOutput"]);
-                    if let Some(local) = inner.lacks_localhost(attempt_id, answered)? {
+                    // One that can't be told leaves the person free to go on, as when it closes.
+                    let found = inner.lacks_localhost(attempt_id, answered);
+                    let local = inner.noted(
+                        "looking for whether a step lacked localhost",
+                        attempt_id,
+                        found,
+                    );
+                    if let Some(local) = local.flatten() {
                         store.set_state(attempt_id, AttemptState::Blocked, Some(&local))?;
                         declined()?;
                         false

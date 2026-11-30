@@ -10,6 +10,8 @@
 //! (see `network`). Keel finds out from what the builder says it lacked, in its structured answer,
 //! and from its last command, if that failed to open a local port.
 
+use std::net::IpAddr;
+
 use keel_core::{AttemptState, Reason, WorkflowStep};
 use keel_store::{Attempt, Retry};
 use serde::Deserialize;
@@ -22,42 +24,57 @@ const JAVA_FRAMES: usize = 3;
 
 /// Whether what a check printed says a server on localhost was refused.
 pub fn refused(text: &str) -> bool {
-    says_refused(text, |line| {
-        port_refused_in(line)
-            // Node, reaching one: `connect EPERM 127.0.0.1:5432`. Anywhere else isn't localhost.
-            || line.split("connect eperm ").skip(1).any(loopback)
-    })
+    says_refused(text, Counted::Localhost)
 }
 
 /// Whether what a command printed says it couldn't open a local port: what a builder waits for.
 /// Failing to reach one isn't that, and neither is a Unix socket, which localhost doesn't open.
 fn refused_a_port(text: &str) -> bool {
-    says_refused(text, |line| {
-        port_refused_in(line) && !line.contains("listen eperm: operation not permitted /")
-    })
+    says_refused(text, Counted::PortsOpened)
 }
 
-/// Whether any line says so, by itself as `on_its_own` reads it, or with the lines around it.
-fn says_refused(text: &str, on_its_own: fn(&str) -> bool) -> bool {
+/// Which refusals count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    /// A server or a port refused, and a connection to localhost.
+    Localhost,
+    /// Only a port that couldn't be opened.
+    PortsOpened,
+}
+
+/// Whether any line says what is `counted`, by itself or with the lines around it.
+fn says_refused(text: &str, counted: Counted) -> bool {
+    let ports_only = counted == Counted::PortsOpened;
     let lines: Vec<String> = text.lines().map(str::to_ascii_lowercase).collect();
     // Python names the call before the error: the line the failing call is on, and in 3.11 and
     // later the marks under it.
     let mut bind_before = false;
     for (at, line) in lines.iter().enumerate() {
-        if on_its_own(line)
+        let on_its_own = match counted {
+            Counted::Localhost => {
+                port_refused_in(line)
+                    // Node, reaching one: `connect EPERM 127.0.0.1:5432`. Anywhere else isn't
+                    // localhost.
+                    || line.split("connect eperm ").skip(1).any(loopback)
+            }
+            Counted::PortsOpened => port_refused_in(line) && !names_unix_socket(line),
+        };
+        if on_its_own
             || turbopack_refused(&lines[at..])
             || (bind_before && python_refused(line))
             || (java_refused(line)
+                // The binding call closest to the error is the one that failed.
                 && lines[at + 1..]
                     .iter()
                     .take(JAVA_FRAMES)
-                    .any(|frame| java_binds(frame)))
+                    .find(|frame| java_binds(frame))
+                    .is_some_and(|frame| !(ports_only && java_unix_socket(frame))))
         {
             return true;
         }
         let marks = line.trim();
         if marks.is_empty() || !marks.chars().all(|c| matches!(c, '^' | '~')) {
-            bind_before = line.contains(".bind(");
+            bind_before = line.contains(".bind(") && !(ports_only && python_binds_a_path(line));
         }
     }
     false
@@ -75,6 +92,54 @@ fn port_refused_in(line: &str) -> bool {
         || line.contains("bind: operation not permitted")
         // Gradle, which needs a socket on localhost to start at all.
         || line.contains("could not create service of type filelockcontentionhandler")
+}
+
+/// Whether a line, in lower case, says what was refused is a Unix socket, as Go and Node do.
+fn names_unix_socket(line: &str) -> bool {
+    // Go: `listen unix /tmp/app.sock: bind: operation not permitted`. What comes before `bind`
+    // is the address, and only a path has a slash.
+    line.contains("listen unix ")
+        || line.contains("listen unixgram ")
+        || line
+            .split_once(": bind: operation not permitted")
+            .and_then(|(before, _)| before.split_whitespace().next_back())
+            .is_some_and(|address| address.contains('/'))
+        // Node names what it couldn't listen on after the error: an address, or else a path.
+        || line
+            .split_once("listen eperm: operation not permitted ")
+            .and_then(|(_, after)| {
+                after
+                    .trim_start()
+                    .split(|c: char| c.is_whitespace() || "'\",;()\\".contains(c))
+                    .next()
+            })
+            .map(|named| named.trim_end_matches('.'))
+            .is_some_and(|named| !named.is_empty() && !is_address(named))
+}
+
+/// An IP address or `localhost`, with or without a port after it.
+fn is_address(text: &str) -> bool {
+    let host = |host: &str| {
+        // What follows `%` names the interface.
+        let ip = host.split('%').next().unwrap_or_default();
+        ip == "localhost" || ip.parse::<IpAddr>().is_ok()
+    };
+    host(text)
+        || text.rsplit_once(':').is_some_and(|(before, port)| {
+            port.parse::<u16>().is_ok() && host(before.trim_matches(['[', ']']))
+        })
+}
+
+/// Python binds a port to a tuple, and a Unix socket to its path: a string.
+fn python_binds_a_path(line: &str) -> bool {
+    line.split_once(".bind(").is_some_and(|(_, argument)| {
+        let argument = argument.trim_start();
+        // A string may have letters before its quote, such as `f` or `rb`.
+        argument.starts_with("str(")
+            || argument
+                .trim_start_matches(['b', 'f', 'r', 'u'])
+                .starts_with(['"', '\''])
+    })
 }
 
 /// Turbopack, which Next 16 builds with, runs PostCSS in a process of its own and talks to it on
@@ -106,6 +171,13 @@ fn java_refused(line: &str) -> bool {
 fn java_binds(frame: &str) -> bool {
     let frame = frame.trim_start();
     frame.starts_with("at ") && (frame.contains(".bind0(") || frame.contains(".bind("))
+}
+
+/// A frame of a class for Unix sockets: Java's own, or a library's such as junixsocket.
+fn java_unix_socket(frame: &str) -> bool {
+    ["sun.nio.ch.unix", "unixdomainsocket", "unixsocket"]
+        .iter()
+        .any(|class| frame.contains(class))
 }
 
 fn loopback(address: &str) -> bool {
@@ -338,6 +410,8 @@ impl Engine {
 
 #[cfg(test)]
 mod waiting_tests {
+    use std::time::Duration;
+
     use keel_core::{AttemptState, Reason};
     use keel_store::{Attempt, ProjectSettings};
     use serde_json::{Value, json};
@@ -581,6 +655,71 @@ mod waiting_tests {
         }
     }
 
+    /// The person goes on without a domain while an MCP client's stop waits for its turn, and
+    /// the step then waits for localhost.
+    #[test]
+    fn a_wait_that_turned_from_a_domain_into_localhost_while_being_stopped_stops() {
+        let w = recorded_project();
+        w.run("a");
+        let waited = w.waiting("a", 1, &["registry.npmjs.org"]);
+        let held = locked(&w.engine.inner.advancing);
+        let (engine, id) = (w.engine.clone(), waited.id.clone());
+        let stopping = std::thread::spawn(move || engine.stop_waiting_by(&id, "bot"));
+        // Long enough for it to have seen the wait for a domain, if it looks before its turn.
+        std::thread::sleep(Duration::from_millis(300));
+        let local = Reason::LocalhostNeeded {
+            why: None,
+            seen: true,
+        };
+        w.store
+            .set_state(&waited.id, AttemptState::Blocked, Some(&local))
+            .unwrap();
+        drop(held);
+
+        stopping.join().unwrap().unwrap();
+
+        assert_eq!(w.state(&waited), "stopped");
+        let events = w.store.events(&waited.id, 0).unwrap();
+        let asked = events.iter().find(|e| e.kind == "stopRequested").unwrap();
+        assert_eq!(asked.data["by"], "bot");
+        assert!(!w.store.project("p").unwrap().allow_localhost);
+    }
+
+    #[test]
+    fn not_being_able_to_tell_whether_localhost_was_lacked_does_not_hold_up_going_without_a_domain()
+    {
+        let w = recorded_project();
+        w.run("a");
+        let earlier = w.builder("a", 0, 1, AttemptState::Failed);
+        let answer = json!({ "message": "x",
+            "neededDomains": [{ "domain": "registry.npmjs.org", "why": "to install" }],
+            "neededLocalhost": { "needed": true, "why": "to build" } });
+        let built = closed(&w, "a", 2, "{}", &[], answer);
+        assert!(matches!(reason(&built), Some(Reason::NetworkNeeded { .. })));
+        // Whether the run went on without localhost before can't be read.
+        rusqlite::Connection::open(w.dir.path().join("keel.db"))
+            .unwrap()
+            .execute(
+                "insert into event (attempt_id, at, kind, data) values (?1, '', 'localhostDeclined', x'00')",
+                [&earlier.id],
+            )
+            .unwrap();
+        assert!(w.store.run_events("a", "localhostDeclined").is_err());
+
+        w.engine
+            .answer_network(&built.id, NetworkAnswer::GoWithout)
+            .unwrap();
+
+        assert_eq!(w.state(&built), "succeeded");
+        assert!(w.kinds(&built).contains(&"networkDeclined".to_owned()));
+        assert_eq!(tries(&w, "a", "check").len(), 1);
+        let log = std::fs::read_to_string(w.dir.path().join("data/keel.log")).unwrap();
+        assert!(
+            log.contains("looking for whether a step lacked localhost"),
+            "{log}"
+        );
+    }
+
     #[test]
     fn each_wait_takes_only_its_own_answer() {
         let w = recorded_project();
@@ -794,17 +933,51 @@ mod tests {
             NODE_LISTEN,
             "Error: listen EPERM: operation not permitted ::1",
             "Error: listen EPERM: operation not permitted 0.0.0.0:3000",
+            "Error: listen EPERM: operation not permitted :::3000",
+            "Error: listen EPERM: operation not permitted ::1:3000",
+            "Error: listen EPERM: operation not permitted fe80::1%lo0:3000",
+            "  message: 'listen EPERM: operation not permitted 127.0.0.1',",
+            "{\"stack\":\"Error: listen EPERM: operation not permitted 127.0.0.1\\n    at Server\"}",
             "Error: bind EPERM 0.0.0.0",
             "server_test.go:12: listen tcp 127.0.0.1:0: bind: operation not permitted",
+            "listen tcp [::1]:8080: bind: operation not permitted",
+            "listen tcp :8080: bind: operation not permitted",
+            "/src/server_test.go:12: listen tcp4 0.0.0.0:80: bind: operation not permitted",
             "PermissionError: [Errno 1] error while attempting to bind on address ('127.0.0.1', 0): operation not permitted",
             "    s.bind((\"127.0.0.1\", 0))\nPermissionError: [Errno 1] Operation not permitted\n",
+            "    s.bind((str(host), 0))\nPermissionError: [Errno 1] Operation not permitted\n",
+            "    self.socket.bind(self.server_address)\nPermissionError: [Errno 1] Operation not permitted\n",
             "java.net.BindException: Operation not permitted\n    at java.base/sun.nio.ch.Net.bind0(Native Method)\n",
+            // A Unix socket refused as well takes nothing from the port.
+            "listen unix /tmp/app.sock: bind: operation not permitted\nlisten tcp 127.0.0.1:0: bind: operation not permitted",
         ] {
             assert!(refused_a_port(text), "{text}");
         }
         for text in [
             "  [cause]: Error: connect EPERM 127.0.0.1:5432 - Local (0.0.0.0:0)",
+            // Node, on a Unix socket, by its path from the root or from where it runs.
             "Error: listen EPERM: operation not permitted /private/tmp/app.sock",
+            "Error: listen EPERM: operation not permitted app.sock",
+            "Error: listen EPERM: operation not permitted ./run/app.sock",
+            "Error: listen EPERM: operation not permitted tmp/app.sock",
+            "  message: 'listen EPERM: operation not permitted app.sock',",
+            // Go, which names the network, or else only the path.
+            "listen unix /tmp/app.sock: bind: operation not permitted",
+            "listen unix app.sock: bind: operation not permitted",
+            "listen unix /Users/me/Library/Application Support/My App.sock: bind: operation not permitted",
+            "listen unixgram /tmp/app.sock: bind: operation not permitted",
+            "listen unixgram app.sock: bind: operation not permitted",
+            "listen unixpacket /tmp/app.sock: bind: operation not permitted",
+            "serving /tmp/app.sock: bind: operation not permitted",
+            // Python binds a Unix socket to a path, and a port to a tuple.
+            "    s.bind(\"/tmp/app.sock\")\nPermissionError: [Errno 1] Operation not permitted\n",
+            ">       s.bind('app.sock')\nE       PermissionError: [Errno 1] Operation not permitted\n",
+            "    s.bind(f\"{folder}/app.sock\")\n    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^\nPermissionError: [Errno 1] Operation not permitted\n",
+            "    s.bind(str(tmp_path / \"app.sock\"))\nPermissionError: [Errno 1] Operation not permitted\n",
+            // Java's own Unix sockets, and a library's.
+            "java.net.BindException: Operation not permitted\n\tat java.base/sun.nio.ch.UnixDomainSockets.bind0(Native Method)\n\tat java.base/sun.nio.ch.UnixDomainSockets.bind(UnixDomainSockets.java:172)\n\tat java.base/sun.nio.ch.ServerSocketChannelImpl.bind(ServerSocketChannelImpl.java:295)\n",
+            "java.net.SocketException: Operation not permitted\n\tat java.base/sun.nio.ch.UnixDispatcher.bind(UnixDispatcher.java:10)\n",
+            "java.net.SocketException: Operation not permitted\n\tat org.newsclub.net.unix.NativeUnixSocket.bind(Native Method)\n",
             "Error: listen EADDRINUSE: address already in use 127.0.0.1:3000",
             "test result: FAILED. 3 passed; 1 failed",
         ] {
