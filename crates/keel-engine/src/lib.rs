@@ -63,6 +63,7 @@ use keel_store::{
     Decision, IssueTold, NewAttempt, NewRun, Project, ProjectSettings, Store, WorkflowResults, now,
 };
 pub use limits::MOST_CONTINUED_BY_ITSELF;
+pub use localhost::LocalhostAnswer;
 pub use network::{NetworkAnswer, is_domain};
 pub use notes::split_assistant_notes;
 pub use notices::{Notice, NoticeSettings, NoticeWatch};
@@ -1609,6 +1610,7 @@ impl Engine {
             }),
             put_off: put_off.as_ref(),
             allowed: None,
+            localhost_opened: false,
         };
         match &setup_first {
             Some(setup) => {

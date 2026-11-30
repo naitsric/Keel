@@ -76,7 +76,12 @@ const GET_RUN: &str = "Get a run: its overall state (working, waitingForPerson, 
                        networkNeeded: `needed` lists each `domain`, `why` as the builder said it or the \
                        `tool` Keel saw fail offline. Only the person answers it, in Keel, by allowing it \
                        or going on without it: there is no tool for either. A client that may start runs \
-                       can only stop the step, with stop_run. It spends no round. In a change across \
+                       can only stop the step, with stop_run. It spends no round. A step that builds and \
+                       can't go on with localhost closed reads `blocked` too, with the `reason` \
+                       localhostNeeded: `why` as the builder said it, and `seen` when its last command \
+                       couldn't open a local port. Only the person answers it, in Keel, by opening \
+                       localhost to the project or going on without it: there is no tool for either, and \
+                       a client that may start runs can only stop it, with stop_run. In a change across \
                        projects, each of \
                        `jointChange.parts` has its `cardId` and `youCan`, the tools this client may use on \
                        that card now. `steps` lists each attempt with its state, \
@@ -200,7 +205,8 @@ const CONFIGURE_PROJECT: &str = "Change a project's GitHub account, setup comman
                                  each value before and after, and shows the person. Nothing else about a project can \
                                  be changed here.";
 const STOP_RUN: &str = "Ask whatever a run has working to stop. It also stops a step that waits for a domain \
-                        (networkNeeded), which neither allows the domain nor goes on without it. It doesn't \
+                        (networkNeeded) or for localhost (localhostNeeded), which neither allows the \
+                        domain nor opens localhost, and doesn't go on without either. It doesn't \
                         close the run: close_run does that for one this client started, and otherwise what \
                         happens next is the person's decision in Keel. Refused if this client may only \
                         read.";

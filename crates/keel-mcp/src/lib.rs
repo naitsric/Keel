@@ -75,6 +75,9 @@ around it.\n\
 networkNeeded, with each domain and why. Tell the person, who allows it, goes on without it or stops the step, in \
 Keel. You can only stop it, with stop_run where youCan lists it, and only if they ask. Don't add the domain yourself \
 to get around the wait: it doesn't answer it.\n\
+- A run also waits when a step that builds can't go on with localhost closed: `waitingFor.reason` is \
+localhostNeeded. Tell the person, who opens localhost to the project, goes on without it or stops the step, in \
+Keel. You can only stop it, with stop_run where youCan lists it, and only if they ask.\n\
 - Close a run you started and won't take further, like one that failed and you won't retry, with close_run. It \
 delivers nothing, and frees its place among the runs you may have open.\n\
 - A card of yours waiting in Todo, like a part waiting for its turn, takes a note at its end with \

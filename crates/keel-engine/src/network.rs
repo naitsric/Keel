@@ -5,6 +5,9 @@
 //! Keel finds out from what a builder says it lacked, in its structured answer, and from the errors
 //! its tools give when Keel itself keeps them offline (see `runner::OFFLINE`), only where they
 //! can't mean anything else.
+//!
+//! The same answer says whether it lacked localhost, which is waited for on its own: see
+//! `localhost`.
 
 use std::collections::HashSet;
 
@@ -13,6 +16,7 @@ use keel_store::{Attempt, Event, Retry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::localhost::{self, LocalhostAnswer};
 use crate::{Engine, Error, Inner, Result, failed_checks, is_trial, locked, runner, workflows};
 
 /// The most domains one step asks for at once.
@@ -23,7 +27,7 @@ const MOST_WHY_CHARS: usize = 300;
 
 /// What a builder answers with. Its final message goes inside it, since asking for a structured
 /// answer leaves no other place for it.
-pub(crate) const BUILDER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["message","neededDomains"],"properties":{"message":{"type":"string","description":"Your whole final message: everything you were asked to say when you finish, written as you would write it."},"neededDomains":{"type":"array","description":"The domains you could not reach because the network is closed to them, without which you could not finish what you were asked. Empty if you lacked none, or managed without them. The person decides whether to allow each one.","items":{"type":"object","additionalProperties":false,"required":["domain","why"],"properties":{"domain":{"type":"string","description":"The host name alone, such as registry.npmjs.org: no scheme, path, port or wildcard."},"why":{"type":"string","description":"What you needed it for, in one sentence, in the language of your message."}}}}}}"#;
+pub(crate) const BUILDER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["message","neededDomains","neededLocalhost"],"properties":{"message":{"type":"string","description":"Your whole final message: everything you were asked to say when you finish, written as you would write it."},"neededDomains":{"type":"array","description":"The domains you could not reach because the network is closed to them, without which you could not finish what you were asked. Empty if you lacked none, or managed without them. The person decides whether to allow each one.","items":{"type":"object","additionalProperties":false,"required":["domain","why"],"properties":{"domain":{"type":"string","description":"The host name alone, such as registry.npmjs.org: no scheme, path, port or wildcard."},"why":{"type":"string","description":"What you needed it for, in one sentence, in the language of your message."}}}},"neededLocalhost":{"type":"object","additionalProperties":false,"required":["needed","why"],"description":"Whether you could not finish what you were asked because a command could not open a port on localhost, which is closed to you unless the project opens it: a local server, or a build tool that talks to its own processes there. The person decides whether to open it.","properties":{"needed":{"type":"boolean","description":"True only if you lacked it and could not finish without it."},"why":{"type":"string","description":"What you needed it for, in one sentence, in the language of your message. Empty if you did not need it."}}}}}"#;
 
 /// What a person says to a step waiting for a domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -121,6 +125,12 @@ pub(crate) fn is_registry_download(host: &str) -> bool {
     PIP.contains(&host)
 }
 
+/// What's kept of what a builder says it needed something for, if it says anything.
+pub(crate) fn said_why(why: &str) -> Option<String> {
+    let why: String = why.trim().chars().take(MOST_WHY_CHARS).collect();
+    (!why.is_empty()).then_some(why)
+}
+
 /// What a builder says it lacked. Only one host at a time, on the internet: an agent asks for what
 /// it needed, and never for a wildcard or for this Mac.
 fn declared(answer: &Value) -> Vec<NeededDomain> {
@@ -133,19 +143,13 @@ fn declared(answer: &Value) -> Vec<NeededDomain> {
             if domain.starts_with("*.") || !is_domain(&domain) || !names_the_internet(&domain) {
                 return None;
             }
-            let why: String = item["why"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(MOST_WHY_CHARS)
-                .collect();
+            let why = item["why"].as_str().and_then(said_why);
             Some(
                 hosts_of(&domain)
                     .into_iter()
                     .map(|host| NeededDomain {
                         domain: host.to_owned(),
-                        why: (!why.is_empty()).then(|| why.clone()),
+                        why: why.clone(),
                         tool: None,
                         frees_offline: false,
                     })
@@ -252,7 +256,7 @@ fn seen(offline: &Offline) -> impl Iterator<Item = NeededDomain> {
 
 /// What the builder's last command printed, if it failed. One it got past, or went on after, doesn't
 /// say it couldn't finish.
-fn last_command_failure(events: &[Event]) -> Option<&str> {
+pub(crate) fn last_command_failure(events: &[Event]) -> Option<&str> {
     let commands: HashSet<&str> = events
         .iter()
         .filter(|e| e.kind == "toolCall" && e.data["name"] == "Bash")
@@ -411,6 +415,18 @@ impl Inner {
         let Some(needed) = self.lacks_network(attempt_id, *state, reason.as_ref(), answer) else {
             return false;
         };
+        self.wait_unless_stopped(attempt_id, state, reason, Reason::NetworkNeeded { needed })
+    }
+
+    /// As a step ends, puts it to wait for the person with `waits` as its reason, unless a stop
+    /// was asked for meanwhile: then it ends stopped. True if it waits.
+    pub(crate) fn wait_unless_stopped(
+        &self,
+        attempt_id: &str,
+        state: &mut AttemptState,
+        reason: &mut Option<Reason>,
+        waits: Reason,
+    ) -> bool {
         // A stop is taken with this held, while the attempt still reads as running: see
         // `Engine::stop`. One taken before the wait is written wins, and one after finds the step
         // waiting, which only its own answer stops.
@@ -421,7 +437,7 @@ impl Inner {
             return false;
         }
         *state = AttemptState::Blocked;
-        *reason = Some(Reason::NetworkNeeded { needed });
+        *reason = Some(waits);
         self.keep_state(attempt_id, *state, reason.as_ref());
         true
     }
@@ -542,10 +558,13 @@ impl Engine {
         self.answer_network_as(attempt_id, answer, None)
     }
 
-    /// Stops a step that waits for a domain, for an MCP client the person lets stop runs. It
-    /// answers nothing else: allowing the domain and going on without it stay the person's. Its
-    /// event names the client, as `stop_by`'s does.
+    /// Stops a step that waits for a domain or for localhost, for an MCP client the person lets
+    /// stop runs. It answers nothing else: allowing the domain, opening localhost and going on
+    /// without either stay the person's. Its event names the client, as `stop_by`'s does.
     pub fn stop_waiting_by(&self, attempt_id: &str, by: &str) -> Result<()> {
+        if localhost::waits(&self.inner.store.attempt(attempt_id)?) {
+            return self.answer_localhost_as(attempt_id, LocalhostAnswer::Stop, Some(by));
+        }
         self.answer_network_as(attempt_id, NetworkAnswer::Stop, Some(by))
     }
 
@@ -596,6 +615,7 @@ impl Engine {
                     commands: None,
                     put_off: None,
                     allowed: Some(&allowed),
+                    localhost_opened: false,
                 };
                 let number = workflows::next_number(&attempts, &attempt.step_id);
                 let started =
@@ -641,16 +661,27 @@ impl Engine {
                     })?;
                     sent
                 } else {
-                    if !store.change_state(
-                        attempt_id,
-                        AttemptState::Blocked,
-                        AttemptState::Succeeded,
-                    )? {
-                        return Err(Error::InvalidState);
+                    // Going on without the domains ends it as it would have ended without asking
+                    // for them, which for one that lacked localhost too is waiting for that.
+                    let events = store.events(attempt_id, 0)?;
+                    let answered = events.iter().rev().find(|e| e.kind == "result");
+                    let answered = answered.map(|e| &e.data["structuredOutput"]);
+                    if let Some(local) = inner.lacks_localhost(attempt_id, answered)? {
+                        store.set_state(attempt_id, AttemptState::Blocked, Some(&local))?;
+                        declined()?;
+                        false
+                    } else {
+                        if !store.change_state(
+                            attempt_id,
+                            AttemptState::Blocked,
+                            AttemptState::Succeeded,
+                        )? {
+                            return Err(Error::InvalidState);
+                        }
+                        declined()?;
+                        finished(AttemptState::Succeeded)?;
+                        true
                     }
-                    declined()?;
-                    finished(AttemptState::Succeeded)?;
-                    true
                 }
             }
             NetworkAnswer::Stop => {
@@ -680,7 +711,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
@@ -740,7 +771,14 @@ mod tests {
     #[test]
     fn the_builders_answer_asks_for_its_message_and_what_it_lacked() {
         let schema: Value = serde_json::from_str(BUILDER_SCHEMA).unwrap();
-        assert_eq!(schema["required"], json!(["message", "neededDomains"]));
+        assert_eq!(
+            schema["required"],
+            json!(["message", "neededDomains", "neededLocalhost"])
+        );
+        assert_eq!(
+            schema["properties"]["neededLocalhost"]["required"],
+            json!(["needed", "why"])
+        );
     }
 
     #[test]
@@ -996,13 +1034,13 @@ mod tests {
 
     /// A project and an engine on it, with runs of one builder written by hand: which variables a
     /// step goes without needs no sandbox to be seen.
-    struct Recorded {
-        dir: tempfile::TempDir,
-        store: Arc<Store>,
-        engine: Engine,
+    pub(crate) struct Recorded {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) store: Arc<Store>,
+        pub(crate) engine: Engine,
     }
 
-    fn recorded_project() -> Recorded {
+    pub(crate) fn recorded_project() -> Recorded {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("keel.db")).unwrap());
         let mut config = Config::new(dir.path().join("data"));
@@ -1033,7 +1071,7 @@ mod tests {
     }
 
     impl Recorded {
-        fn run(&self, run: &str) {
+        pub(crate) fn run(&self, run: &str) {
             let workflow = json!([
                 { "type": "agent", "id": "builder", "model": "m", "effort": null, "tools": "build", "prompt": "p", "maxTurns": null, "maxBudgetUsd": null },
                 { "type": "check", "id": "check", "run": "make test" },
@@ -1056,7 +1094,13 @@ mod tests {
                 .unwrap();
         }
 
-        fn builder(&self, run: &str, round: i64, number: i64, state: AttemptState) -> Attempt {
+        pub(crate) fn builder(
+            &self,
+            run: &str,
+            round: i64,
+            number: i64,
+            state: AttemptState,
+        ) -> Attempt {
             self.attempt(run, "builder", round, number, state, "{}")
         }
 
@@ -1065,7 +1109,7 @@ mod tests {
             self.attempt(run, "check", 0, number, state, settings)
         }
 
-        fn attempt(
+        pub(crate) fn attempt(
             &self,
             run: &str,
             step: &str,
@@ -1107,17 +1151,17 @@ mod tests {
             self.store.attempt(&id).unwrap()
         }
 
-        fn kinds(&self, attempt: &Attempt) -> Vec<String> {
+        pub(crate) fn kinds(&self, attempt: &Attempt) -> Vec<String> {
             let events = self.store.events(&attempt.id, 0).unwrap();
             events.into_iter().map(|event| event.kind).collect()
         }
 
-        fn state(&self, attempt: &Attempt) -> String {
+        pub(crate) fn state(&self, attempt: &Attempt) -> String {
             self.store.attempt(&attempt.id).unwrap().state
         }
 
         /// A builder's try that waits for these, as it ended.
-        fn waiting(&self, run: &str, number: i64, domains: &[&str]) -> Attempt {
+        pub(crate) fn waiting(&self, run: &str, number: i64, domains: &[&str]) -> Attempt {
             let attempt = self.builder(run, 0, number, AttemptState::Blocked);
             let reason = Reason::NetworkNeeded {
                 needed: domains.iter().map(|domain| lacked(domain, None)).collect(),

@@ -70,6 +70,8 @@ pub(crate) struct Monitor {
     proxy: Option<Proxy>,
     /// A check that ran with localhost open.
     localhost_open: bool,
+    /// A step that builds, or a check, that runs with localhost closed.
+    localhost_closed: bool,
     /// A check that ran with a proxy to the network, whose password it could print.
     had_proxy: bool,
 }
@@ -103,6 +105,7 @@ impl Monitor {
             services: None,
             proxy: None,
             localhost_open: opens_localhost(attempt),
+            localhost_closed: localhost::closed_to(attempt),
             had_proxy: reaches(attempt).is_some(),
         }
     }
@@ -1221,6 +1224,8 @@ impl Inner {
             pid: activity.pid,
             minutes: quiet.as_secs() / 60,
             cpu_percent: activity.cpu_percent,
+            // Only a command can be waiting for a port.
+            localhost_closed: m.localhost_closed && activity.command.is_some(),
         };
         let already = {
             // Looking at the process takes a while, and a person may have said to wait meanwhile.
@@ -1697,10 +1702,11 @@ impl Inner {
         if state == AttemptState::Succeeded && m.role == "reviewer" {
             self.correct_review(&m);
         }
-        // A step that couldn't go on for lack of a domain waits for the person, before anything
-        // judges it or sends it back: see `network`.
+        // A step that couldn't go on for lack of a domain, or of localhost, waits for the person,
+        // before anything judges it or sends it back: see `network` and `localhost`.
         let answer = m.result.as_ref().and_then(|r| r.structured_output.as_ref());
-        let waits = self.waits_for_network(&m.attempt_id, &mut state, &mut reason, answer);
+        let waits = self.waits_for_network(&m.attempt_id, &mut state, &mut reason, answer)
+            || self.waits_for_localhost(&m.attempt_id, &mut state, &mut reason, answer);
         #[cfg(test)]
         if waits && let Some(hook) = locked(&self.once_it_waits).as_ref() {
             hook(&m.attempt_id);

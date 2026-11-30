@@ -2424,6 +2424,121 @@ describe("a step skipped for the risks of what was asked", () => {
   });
 });
 
+describe("a step waiting for localhost", () => {
+  let root: Root;
+  let answered: unknown[];
+  let errors: string[];
+  const page = () => document.body.textContent ?? "";
+  const buttons = () => [...document.querySelectorAll("button")].map((b) => b.textContent);
+  const button = (text: string) => [...document.querySelectorAll("button")].find((b) => b.textContent === text);
+  const press = async (text: string) => {
+    await act(async () => button(text)?.click());
+    await act(() => Promise.resolve());
+  };
+  const waiting = (reason: { why?: string; seen?: boolean }, fields: Partial<Attempt> = {}) => attempt({ id: "builder-1", runId: "r1", stepId: "builder", tools: "build", state: "blocked", reason: { code: "localhostNeeded", ...reason }, ...fields });
+  const render = async (shown: Attempt) => {
+    act(() => root.render(<Actions attempt={shown} projectId="p1" agentsWrote onError={(message) => errors.push(message)} />));
+    await act(() => Promise.resolve());
+  };
+  const arm = () => act(() => vi.advanceTimersByTime(800));
+  const show = async (shown: Attempt) => {
+    await render(shown);
+    arm();
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    await i18next.changeLanguage("en");
+    answered = [];
+    errors = [];
+    mockIPC((command, args) => {
+      if (command === "localhost_answer") answered.push(args);
+      return command === "run_command_changes" ? [] : null;
+    });
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+  });
+
+  const OPEN = "Open localhost to this project and go on";
+  const WITHOUT = "Go on without localhost";
+
+  it("says why, as the builder's words, with its three answers and no other", async () => {
+    await show(waiting({ why: "to run next build" }));
+    expect(page()).toContain("builder needs localhost, which the project keeps closed");
+    expect(page()).toContain("The agent says: to run next build");
+    expect(page()).not.toContain("couldn't open a local port");
+    // What opening it lets through, and that it's the whole project's.
+    expect(page()).toContain("any service running on this Mac");
+    expect(page()).toContain("for the whole project");
+    expect(buttons()).toEqual([OPEN, WITHOUT, "Stop"]);
+    expect(answered).toEqual([]);
+  });
+
+  it("says what Keel saw, when the builder didn't say", async () => {
+    await show(waiting({ seen: true }));
+    expect(page()).toContain("The builder's last command failed because it couldn't open a local port.");
+    expect(page()).not.toContain("The agent says");
+  });
+
+  it("sends each answer only when it's chosen", async () => {
+    for (const [text, answer] of [
+      [OPEN, "open"],
+      [WITHOUT, "goWithout"],
+      ["Stop", "stop"],
+    ]) {
+      await show(waiting({ seen: true }, { id: `a-${answer}` }));
+      await press(text);
+      expect(answered.at(-1)).toEqual({ attemptId: `a-${answer}`, answer });
+      act(() => root.render(<></>));
+    }
+    expect(answered).toHaveLength(3);
+  });
+
+  it.each([OPEN, WITHOUT])("only takes “%s” after a moment, and not on Enter", async (text) => {
+    await render(waiting({ seen: true }));
+    expect(button(text)?.disabled).toBe(true);
+    await press(text);
+    expect(answered).toEqual([]);
+    arm();
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => void button(text)?.dispatchEvent(enter));
+    expect(enter.defaultPrevented).toBe(true);
+  });
+
+  it("says why when the answer can't be taken", async () => {
+    mockIPC((command) => {
+      if (command === "localhost_answer") throw { code: "invalidState", reason: null, detail: null };
+      return [];
+    });
+    await show(waiting({ seen: true }));
+    await press(WITHOUT);
+    expect(errors).toHaveLength(1);
+    expect(button(WITHOUT)?.disabled).toBe(false);
+  });
+
+  it("says above what to choose, and in the activity what was chosen", async () => {
+    act(() => root.render(<Summary run={runWith(deliverNext)} attempts={[waiting({ seen: true })]} current={waiting({ seen: true })} commands={[]} rawCheck="intact" closedBy={null} onShowChanges={() => {}} />));
+    expect(page()).toContain("Choose above: open localhost, go on without it, or stop.");
+    const events: AuditEvent[] = ["localhostAllowed", "localhostDeclined"].map((kind, index) => ({ seq: index + 1, attemptId: "builder-1", at: "2026-01-01T00:00:00Z", kind, data: {} }));
+    act(() => root.render(<ActivityTab events={events} role="worker" />));
+    expect(page()).toContain("You opened localhost to this project");
+    expect(page()).toContain("You chose to go on without localhost");
+  });
+
+  it("is said in Spanish too", async () => {
+    await i18next.changeLanguage("es");
+    await show(waiting({ why: "para compilar", seen: true }));
+    expect(buttons()).toEqual(["Abrir localhost a este proyecto y seguir", "Seguir sin localhost", "Detener"]);
+    expect(page()).toContain("builder necesita localhost, que el proyecto tiene cerrado");
+    expect(page()).toContain("El agente dice: para compilar");
+    expect(page()).toContain("El último comando del builder falló porque no pudo abrir un puerto local.");
+  });
+});
+
 describe("a step waiting for a domain the project doesn't allow", () => {
   let root: Root;
   let answered: unknown[];
