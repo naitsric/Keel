@@ -17,6 +17,7 @@ use keel_store::{Attempt, Retry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::skipped_tests::without_colours;
 use crate::{Engine, Error, Inner, Result, is_trial, locked, network, workflows};
 
 /// How far below Java's error the call that failed is named.
@@ -45,7 +46,11 @@ enum Counted {
 /// Whether any line says what is `counted`, by itself or with the lines around it.
 fn says_refused(text: &str, counted: Counted) -> bool {
     let ports_only = counted == Counted::PortsOpened;
-    let lines: Vec<String> = text.lines().map(str::to_ascii_lowercase).collect();
+    // A tool may colour any part of what it prints, an address included.
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| without_colours(line).to_ascii_lowercase())
+        .collect();
     // Python names the call before the error: the line the failing call is on, and in 3.11 and
     // later the marks under it.
     let mut bind_before = false;
@@ -97,14 +102,15 @@ fn port_refused_in(line: &str) -> bool {
 /// Whether a line, in lower case, says what was refused is a Unix socket, as Go and Node do.
 fn names_unix_socket(line: &str) -> bool {
     // Go: `listen unix /tmp/app.sock: bind: operation not permitted`. What comes before `bind`
-    // is the address, and only a path has a slash.
+    // is the address, and anything but a host and a port is a path.
     line.contains("listen unix ")
         || line.contains("listen unixgram ")
         || line
             .split_once(": bind: operation not permitted")
             .and_then(|(before, _)| before.split_whitespace().next_back())
-            .is_some_and(|address| address.contains('/'))
+            .is_some_and(|address| !is_host_and_port(address))
         // Node names what it couldn't listen on after the error: an address, or else a path.
+        // Only what is clearly a path counts, as an address can come with more around it.
         || line
             .split_once("listen eperm: operation not permitted ")
             .and_then(|(_, after)| {
@@ -113,21 +119,27 @@ fn names_unix_socket(line: &str) -> bool {
                     .split(|c: char| c.is_whitespace() || "'\",;()\\".contains(c))
                     .next()
             })
-            .map(|named| named.trim_end_matches('.'))
-            .is_some_and(|named| !named.is_empty() && !is_address(named))
+            .map(|named| named.trim_end_matches(['.', ']', '}', ':']))
+            .is_some_and(is_path)
 }
 
-/// An IP address or `localhost`, with or without a port after it.
-fn is_address(text: &str) -> bool {
-    let host = |host: &str| {
+/// A TCP address as Go writes it: an IP address, `localhost` or nothing, and then a port.
+fn is_host_and_port(text: &str) -> bool {
+    text.rsplit_once(':').is_some_and(|(host, port)| {
         // What follows `%` names the interface.
+        let host = host.trim_matches(['[', ']']);
         let ip = host.split('%').next().unwrap_or_default();
-        ip == "localhost" || ip.parse::<IpAddr>().is_ok()
-    };
-    host(text)
-        || text.rsplit_once(':').is_some_and(|(before, port)| {
-            port.parse::<u16>().is_ok() && host(before.trim_matches(['[', ']']))
-        })
+        port.parse::<u16>().is_ok()
+            && (host.is_empty() || ip == "localhost" || ip.parse::<IpAddr>().is_ok())
+    })
+}
+
+/// A path from the root, from the home folder or from where a command runs, or a socket's file.
+fn is_path(text: &str) -> bool {
+    ["/", "./", "../", "~"]
+        .iter()
+        .any(|start| text.starts_with(start))
+        || text.ends_with(".sock")
 }
 
 /// Python binds a port to a tuple, and a Unix socket to its path: a string.
@@ -721,6 +733,37 @@ mod waiting_tests {
     }
 
     #[test]
+    fn a_record_that_cannot_be_read_does_not_hold_up_going_without_a_domain() {
+        let w = recorded_project();
+        w.run("a");
+        let answer = json!({ "message": "x",
+            "neededDomains": [{ "domain": "registry.npmjs.org", "why": "to install" }],
+            "neededLocalhost": { "needed": true, "why": "to build" } });
+        let built = closed(&w, "a", 1, "{}", &[], answer);
+        assert!(matches!(reason(&built), Some(Reason::NetworkNeeded { .. })));
+        rusqlite::Connection::open(w.dir.path().join("keel.db"))
+            .unwrap()
+            .execute(
+                "insert into event (attempt_id, at, kind, data) values (?1, '', 'text', x'00')",
+                [&built.id],
+            )
+            .unwrap();
+        assert!(w.store.events(&built.id, 0).is_err());
+
+        w.engine
+            .answer_network(&built.id, NetworkAnswer::GoWithout)
+            .unwrap();
+
+        assert_eq!(w.state(&built), "succeeded");
+        assert_eq!(tries(&w, "a", "check").len(), 1);
+        let log = std::fs::read_to_string(w.dir.path().join("data/keel.log")).unwrap();
+        assert!(
+            log.contains("looking for whether a step lacked localhost"),
+            "{log}"
+        );
+    }
+
+    #[test]
     fn each_wait_takes_only_its_own_answer() {
         let w = recorded_project();
         let local = waiting(&w, "a");
@@ -942,6 +985,11 @@ mod tests {
             "server_test.go:12: listen tcp 127.0.0.1:0: bind: operation not permitted",
             "listen tcp [::1]:8080: bind: operation not permitted",
             "listen tcp :8080: bind: operation not permitted",
+            // Node's address with what the record around it puts after, or coloured.
+            "[Error: listen EPERM: operation not permitted 127.0.0.1:3000] {",
+            "listen EPERM: operation not permitted 127.0.0.1:3000:",
+            "listen EPERM: operation not permitted \u{1b}[31m127.0.0.1:3000\u{1b}[39m:",
+            "listen EPERM: operation not permitted \u{1b}[31m127.0.0.1:3000\u{1b}[39m",
             "/src/server_test.go:12: listen tcp4 0.0.0.0:80: bind: operation not permitted",
             "PermissionError: [Errno 1] error while attempting to bind on address ('127.0.0.1', 0): operation not permitted",
             "    s.bind((\"127.0.0.1\", 0))\nPermissionError: [Errno 1] Operation not permitted\n",
@@ -968,7 +1016,9 @@ mod tests {
             "listen unixgram /tmp/app.sock: bind: operation not permitted",
             "listen unixgram app.sock: bind: operation not permitted",
             "listen unixpacket /tmp/app.sock: bind: operation not permitted",
+            "listen unixpacket app.sock: bind: operation not permitted",
             "serving /tmp/app.sock: bind: operation not permitted",
+            "serving app.sock: bind: operation not permitted",
             // Python binds a Unix socket to a path, and a port to a tuple.
             "    s.bind(\"/tmp/app.sock\")\nPermissionError: [Errno 1] Operation not permitted\n",
             ">       s.bind('app.sock')\nE       PermissionError: [Errno 1] Operation not permitted\n",

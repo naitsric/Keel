@@ -667,17 +667,16 @@ impl Engine {
                 } else {
                     // Going on without the domains ends it as it would have ended without asking
                     // for them, which for one that lacked localhost too is waiting for that.
-                    let events = store.events(attempt_id, 0)?;
-                    let answered = events.iter().rev().find(|e| e.kind == "result");
-                    let answered = answered.map(|e| &e.data["structuredOutput"]);
                     // One that can't be told leaves the person free to go on, as when it closes.
-                    let found = inner.lacks_localhost(attempt_id, answered);
-                    let local = inner.noted(
-                        "looking for whether a step lacked localhost",
-                        attempt_id,
-                        found,
-                    );
-                    if let Some(local) = local.flatten() {
+                    let looking = "looking for whether a step lacked localhost";
+                    let events = inner.noted(looking, attempt_id, store.events(attempt_id, 0));
+                    let local = events.and_then(|events| {
+                        let answered = events.iter().rev().find(|e| e.kind == "result");
+                        let answered = answered.map(|e| &e.data["structuredOutput"]);
+                        let found = inner.lacks_localhost(attempt_id, answered);
+                        inner.noted(looking, attempt_id, found).flatten()
+                    });
+                    if let Some(local) = local {
                         store.set_state(attempt_id, AttemptState::Blocked, Some(&local))?;
                         declined()?;
                         false
