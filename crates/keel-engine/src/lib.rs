@@ -29,6 +29,7 @@ mod services;
 mod sizing;
 mod skipped_tests;
 mod specs;
+mod temp;
 #[cfg(test)]
 mod testing;
 mod verification;
@@ -76,6 +77,7 @@ use serde_json::json;
 pub use sizing::skipped_steps;
 pub use specs::of_attempt as spec_of_attempt;
 pub use specs::{Answer, AnswerChoice, Spec};
+pub use temp::folder as temp_folder;
 pub use verification::in_round as verifications_in_round;
 pub use verification::{Outcome, Verification, WhyNotProven};
 pub use verification::{after_last_build, changed_since};
@@ -184,6 +186,10 @@ pub struct Config {
     /// app has it, finds the domain's address and refuses this Mac's and a private network's.
     /// Tests give one that leads to a server of theirs.
     pub check_connects: Option<Connector>,
+    /// Where each run's builder gets a temporary folder of its own: see `temp`. The app gives
+    /// `temp_folder`'s. With none, a builder's commands use Claude Code's, which every session of
+    /// the user shares.
+    pub temp_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -207,6 +213,7 @@ impl Config {
             limit_look_again: limits::LOOK_AGAIN,
             bash_hook: None,
             check_connects: None,
+            temp_dir: None,
         }
     }
 }
@@ -2203,6 +2210,7 @@ impl Inner {
     /// comes back for it. Each folder is moved out of the copy at once and deleted after, and only
     /// while the run is still ended, so a run a person opens again stops being freed.
     fn free_now(&self, run_id: &str) {
+        self.free_temp(run_id);
         let Some(git) = locked(&self.tools).git.clone().map(Git::new) else {
             return;
         };
@@ -2226,6 +2234,35 @@ impl Inner {
             remove_all(&entry.path());
         }
         let _ = std::fs::remove_dir(&trash);
+    }
+
+    /// The run's own temporary folder, for its builder's commands: see `temp`. None where Keel has
+    /// nowhere to put one or couldn't make it, and then they use Claude Code's, as before.
+    fn run_temp(&self, run_id: &str) -> Option<PathBuf> {
+        let base = self.config.temp_dir.as_deref()?;
+        let made = temp::create(base, run_id);
+        self.noted("making the run's temporary folder", run_id, made)
+    }
+
+    /// Deletes the temporary folder of a run that has ended, which a builder may have left a whole
+    /// copy of the project in. It's taken out of the way while the run is still ended, and deleted
+    /// after, so a run a person opens again gets a new one.
+    fn free_temp(&self, run_id: &str) {
+        let Some(base) = self.config.temp_dir.as_deref() else {
+            return;
+        };
+        {
+            // What `retry` holds while it opens the run again and starts the step.
+            let _guard = locked(&self.advancing);
+            let ended = self
+                .store
+                .run(run_id)
+                .is_ok_and(|run| run.finished_at.is_some());
+            if ended {
+                temp::move_aside(base, run_id, &new_id());
+            }
+        }
+        temp::delete_going(base);
     }
 
     /// Whether `name` can go from the run's copy now. Not while the run is open. A trial that failed

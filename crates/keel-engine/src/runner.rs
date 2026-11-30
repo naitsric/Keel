@@ -794,6 +794,8 @@ impl Inner {
             env_file: can_write.then(|| dir.join(format!("{stem}.env"))),
         };
         let args = command.args(spec);
+        // The run's own, for what its commands keep in `$TMPDIR`.
+        let temp = can_write.then(|| self.run_temp(&attempt.run_id)).flatten();
         let version = auth::read_version(&claude, &tools.path_env);
         let account = AuthStatus::read(&claude, &tools.path_env).and_then(|a| a.account_label());
         store.patch_attempt(
@@ -818,6 +820,7 @@ impl Inner {
                 "resumedFrom": attempt.resumed_from,
                 "skill": skill_line,
                 "home": can_write.then(|| run_home(&workspace)),
+                "temp": temp,
             }),
         )?;
         if self.stop_requested(&attempt.id) {
@@ -857,6 +860,9 @@ impl Inner {
         // After the project's own variables, as for a check, so the folder is always Keel's.
         if can_write {
             process_command.env(screenshots::VARIABLE, screenshots::folder(&workspace));
+            if let Some(temp) = &temp {
+                process_command.env(keel_harness::command::TEMP_DIR, temp);
+            }
         }
         let child = process::spawn_step(process_command, &prompt_file, &raw_path, &stderr_path)?;
         let mut monitor = self.track_process(attempt, child, project_id)?;
