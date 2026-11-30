@@ -1248,6 +1248,63 @@ async fn a_run_waiting_for_a_domain_says_only_the_person_answers_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_run_waiting_for_localhost_may_only_be_stopped_by_a_client() {
+    let w = world();
+    let bot = w.manager();
+    let runner = w.client("Runner", true);
+    let reader = w.client("Reader", false);
+    let project = with_domains(&w, &[]);
+    // The same builder, waiting for localhost instead.
+    w.waiting_for_a_domain(&project.id, "run-local", "attempt-local");
+    let reason = Reason::LocalhostNeeded {
+        why: Some("to run next build".into()),
+        seen: false,
+    };
+    w.store
+        .set_state("attempt-local", AttemptState::Blocked, Some(&reason))
+        .unwrap();
+    let get = || -> GetRunArgs { serde_json::from_value(json!({ "run": "run-local" })).unwrap() };
+    let stop = || -> StopRunArgs { serde_json::from_value(json!({ "run": "run-local" })).unwrap() };
+
+    let run = w.server.get_run(bot.clone(), get()).await.unwrap();
+
+    assert_eq!(run["state"], "waitingForPerson");
+    let waiting = &run["waitingFor"];
+    assert_eq!(
+        waiting["reason"],
+        json!({ "code": "localhostNeeded", "why": "to run next build" })
+    );
+    let who = waiting["who"].as_str().unwrap();
+    assert!(who.contains("Only the person"), "{who}");
+    assert!(who.contains("localhost"), "{who}");
+    assert!(who.contains("in Keel"), "{who}");
+    let may = waiting["youCan"].to_string();
+    assert!(!may.contains("retry_step"), "{may}");
+    assert!(may.contains("stop_run"), "{may}");
+
+    // Not even a client that configures projects opens it.
+    let asked: Result<ConfigureProjectArgs, _> =
+        serde_json::from_value(json!({ "project": "app", "allowLocalhost": true }));
+    assert!(asked.is_err());
+    let refusal = w.server.stop_run(reader, stop()).await.unwrap_err().0;
+    assert!(refusal.contains("only read"), "{refusal}");
+    assert_eq!(w.store.attempt("attempt-local").unwrap().state, "blocked");
+
+    let stopped = w.server.stop_run(runner, stop()).await.unwrap();
+
+    assert_eq!(stopped["waitingFor"]["state"], "stopped");
+    assert!(!w.store.project(&project.id).unwrap().allow_localhost);
+    let events = w.store.events("attempt-local", 0).unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    assert!(!kinds.contains(&"localhostAllowed"), "{kinds:?}");
+    assert!(!kinds.contains(&"localhostDeclined"), "{kinds:?}");
+    let asked = events.iter().find(|e| e.kind == "stopRequested").unwrap();
+    assert_eq!(asked.data["by"], "Runner");
+    // Nothing left to stop.
+    assert!(w.server.stop_run(bot, stop()).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn list_projects_names_the_github_accounts_in_keel() {
     let w = world();
     let reader = w.client("Reader", false);

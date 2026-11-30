@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { keymapHeld, watchKeymapHold } from "../commands/keymapHold";
 import { useRunCommands } from "../commands/pageCommands";
-import { api, type BrainNote, type Attempt, type AttemptState, type AuditEvent, type CommandChange, isActive, type NeededDomain, type NetworkAnswer, type PrState, type PullRequestAsked, type QuestionAnswer, type Questioned, type RawCheck, type Reason, type Run, type RunJoint, type Screenshot, type Screenshots, type SpecDecided, type SpecQuestion, type VerificationOutput } from "../lib/api";
+import { api, type BrainNote, type Attempt, type AttemptState, type AuditEvent, type CommandChange, isActive, type LocalhostAnswer, type NeededDomain, type NetworkAnswer, type PrState, type PullRequestAsked, type QuestionAnswer, type Questioned, type RawCheck, type Reason, type Run, type RunJoint, type Screenshot, type Screenshots, type SpecDecided, type SpecQuestion, type VerificationOutput } from "../lib/api";
 import { accountsOf, activityFrom, type ActivityItem, agentCouldHaveWritten, approvalOutcome, askedText, breakableIds, changedSince, checkSentBackInto, closedByAssistant, type CommandEnd, commandEnd, commandsFrom, type CommandRun, explainingAttempts, filesChangedBy, findingsOf, type FindingShown, focusAttempt, gist, latestOfEachStep, notProvenInRound, pullRequestAsked, reviewsOfRound, roundsAnswered, sentBackByAssistant, shownState, specifyingAttempt, specOf, standingChecks, toolSummary, touchesWorkflows, stillGoing, uncheckedInRound, uncheckedOf, verificationCounts, verificationInRound, verificationLine, verificationOf, whyNotProven } from "../lib/audit";
 import { contractChangedText, partText, partWarningText } from "../lib/board";
 import { attemptChoices, canSendBack, canSendBackFromCheck, type FlowNode, flowOf, isReadOnlyTask, nodeOfAttempt, nodeWithKey, parseSteps } from "../lib/flow";
@@ -141,7 +141,7 @@ export function Summary({ run, attempts, current, commands, rawCheck, closedBy, 
   const followed = attempts.some((a) => a.kind === "watch");
   // A run that only had to work out what's asked has that to say for itself, and no worker to say it.
   const onlyUnderstood = !mapper && explaining.length === 0 && current.state === "succeeded" ? specOf(current) : null;
-  const decision = mapper && current.state === "succeeded" ? "run.decideMap" : run?.prUrl && (run.finishedAt || current.state === "watching" || !followed) ? PR_DECISIONS[run.prState ?? "draft"] : current.reason?.code === "reworkLimit" ? "run.decideReworkLimit" : current.state === "blocked" && current.reason?.code === "networkNeeded" ? "run.decideNetwork" : between ? "run.decideActive" : DECISIONS[current.state];
+  const decision = mapper && current.state === "succeeded" ? "run.decideMap" : run?.prUrl && (run.finishedAt || current.state === "watching" || !followed) ? PR_DECISIONS[run.prState ?? "draft"] : current.reason?.code === "reworkLimit" ? "run.decideReworkLimit" : current.state === "blocked" && current.reason?.code === "networkNeeded" ? "run.decideNetwork" : current.state === "blocked" && current.reason?.code === "localhostNeeded" ? "run.decideLocalhost" : between ? "run.decideActive" : DECISIONS[current.state];
   return (
     <Card className={cx("grid gap-5 p-4 md:grid-cols-2", going && "mt-6 border-l-2 border-l-accent")}>
       <h2 className="text-[13px] font-semibold md:col-span-2">{t(going ? "run.summaryTitle" : "run.summaryTitleDone")}</h2>
@@ -1331,6 +1331,46 @@ function NetworkWait({ attempt, onError }: { attempt: Attempt; onError: (message
 }
 
 /**
+ * A step that couldn't go on with localhost closed: why, what opening it lets through, and what the
+ * person can say. What an agent says it needed it for is marked as its words.
+ */
+function LocalhostWait({ attempt, onError }: { attempt: Attempt; onError: (message: string) => void }) {
+  const { t } = useTranslation();
+  const armed = useArmed();
+  const [busy, setBusy] = useState(false);
+  const why = attempt.reason?.why as string | undefined;
+  const answer = (said: LocalhostAnswer) => {
+    setBusy(true);
+    void api
+      .localhostAnswer(attempt.id, said)
+      .catch((e) => onError(errorText(t, e)))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <Card role="alert" className="border-warning/40 p-4">
+      <p className="flex items-center gap-2 text-[13px] font-semibold text-warning">
+        <AlertTriangle size={15} />
+        {t("run.localhostTitle", { step: attempt.stepId })}
+      </p>
+      {attempt.reason?.seen === true && <p className="selectable mt-1.5 text-[12.5px] break-words">{t("run.localhostSeen")}</p>}
+      {why && <p className="selectable mt-1.5 text-[12.5px] break-words text-muted">{t("run.networkWhy", { why })}</p>}
+      <p className="mt-2 text-[12px] break-words text-muted">{t("run.localhostNote", { setting: t("settings.localhost") })}</p>
+      <div className="mt-2.5 flex flex-wrap gap-2">
+        <Button variant="primary" disabled={!armed || busy} onKeyDown={ignoreEnter} onClick={() => answer("open")}>
+          {t("run.localhostOpenAnswer")}
+        </Button>
+        <Button disabled={!armed || busy} onKeyDown={ignoreEnter} onClick={() => answer("goWithout")}>
+          {t("run.localhostGoWithout")}
+        </Button>
+        <Button variant="danger" disabled={busy} onClick={() => answer("stop")}>
+          {t("run.localhostStop")}
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
+/**
  * What can be done with a step that stopped. `agentsWrote` says whether an agent that can change files
  * has had the run's copy: a setup started then gets no more than the agents do, and the person is told
  * before choosing.
@@ -1359,6 +1399,7 @@ export function Actions({ attempt, projectId, agentsWrote, canSendBack = false, 
     );
   }
   if (attempt.state === "blocked" && attempt.reason?.code === "networkNeeded") return <NetworkWait attempt={attempt} onError={onError} />;
+  if (attempt.state === "blocked" && attempt.reason?.code === "localhostNeeded") return <LocalhostWait attempt={attempt} onError={onError} />;
   if (attempt.kind === "watch" && (attempt.state === "watching" || attempt.state === "blocked")) return <WatchActions attempt={attempt} act={act} />;
   if (attempt.kind === "deliver" && attempt.state === "blocked" && attempt.reason?.code === "pullRequestAhead") return <WatchActions attempt={attempt} act={act} />;
   if (attempt.state === "stalled") {
@@ -1556,6 +1597,10 @@ function ActivityEntry({ item, role, corrected }: { item: ActivityItem; role: At
       return line(t("activity.networkAllowed", { domains: (data.domains ?? []).join(", ") }), "font-medium");
     case "networkDeclined":
       return line(t("activity.networkDeclined", { domains: (data.domains ?? []).join(", ") }), "font-medium");
+    case "localhostAllowed":
+      return line(t("activity.localhostAllowed"), "font-medium");
+    case "localhostDeclined":
+      return line(t("activity.localhostDeclined"), "font-medium");
     case "checkSentBack":
       return line(t("activity.checkSentBack", { round: data.round + 1 }), "text-warning");
     case "checkNotSentBack":

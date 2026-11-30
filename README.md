@@ -163,6 +163,11 @@ one of them is part of the change and reaches no agent as a rule until you merge
   check and its builder's commands, and then they can reach any service on your Mac. Keel
   proposes it for a Gradle project, since Gradle talks to its own processes there. Setup stays
   closed, and the approval says when a run had it open.
+- When a builder says it couldn't go on without localhost, or its last command fails because it
+  couldn't open a local port, the run waits for you: open localhost to the project and repeat the
+  step, go on without it, or stop. A check that fails that way points at the setting. Some tools,
+  such as `next build` with Turbopack, can instead hang without saying why, so a step that looks
+  stuck with localhost closed tells you it may be waiting for a local port.
 - A setup command installs dependencies once per run, before any agent. It's the one step with
   internet access and the only one that fills the project's cache shared by its runs, and it
   still can't reach your home folder or anything else on your Mac. A setup that runs after an
@@ -237,9 +242,10 @@ MCP server.
 | Add and configure projects, if you let it              | `add_project`, `configure_project` |
 
 **It can't decide for you.** A client can't approve or reject a step, answer a step's questions,
-allow the domain a run waits for or go on without it, merge, remove a project, save a workflow or
-accept anything into the Brain: a run that needs you waits for you in the app. A client that can
-start runs can stop one that waits for a domain. Nor can it change settings, apart from a project's GitHub account,
+allow the domain a run waits for or open localhost to it, or go on without either, merge, remove a
+project, save a workflow or accept anything into the Brain: a run that needs you waits for you in
+the app. A client that can start runs can stop one that waits for a domain or for localhost. Nor can
+it change settings, apart from a project's GitHub account,
 commands and allowed domains if you let it, as below. Whether it can start runs, whether it can give feedback, and
 whether it can add and configure projects, you allow for each client, and no client can change that.
 **Settings** shows every call, and revoking a client cuts it off at once.

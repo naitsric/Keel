@@ -377,6 +377,10 @@ pub enum Reason {
         pid: Option<i32>,
         minutes: u64,
         cpu_percent: f32,
+        /// The step runs a command with localhost closed to it, so the command may be waiting for
+        /// a local port it was refused. macOS leaves no trace of that, so nothing says it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localhost_closed: bool,
     },
     /// A project runs one step with commands at a time, and another one has the turn: `step`, in
     /// the run `run_id`, whose title is `title`. Each run still works in its own copy. A reason
@@ -583,6 +587,21 @@ pub enum Reason {
     /// couldn't be started over. It still waits, and they can say so again.
     DomainAllowedNotStarted {
         domains: Vec<String>,
+        detail: String,
+    },
+    /// A step that builds couldn't go on with localhost closed, which the project keeps it. It
+    /// waits for the person, who opens it to the project, goes on without it or stops it.
+    LocalhostNeeded {
+        /// What it was needed for, as the builder said it: an agent's words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+        /// Keel saw the builder's last command fail because it couldn't open a local port.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        seen: bool,
+    },
+    /// A person opened localhost for a step that waited for it, and the project has it open now,
+    /// but the step couldn't be started over. It still waits, and they can say so again.
+    LocalhostOpenedNotStarted {
         detail: String,
     },
 }
@@ -888,6 +907,9 @@ impl Reason {
             Self::NetworkNeeded { .. } => false,
             // One step, which still waits.
             Self::DomainAllowedNotStarted { .. } => false,
+            // One run, whose project keeps closed what it needs.
+            Self::LocalhostNeeded { .. } => false,
+            Self::LocalhostOpenedNotStarted { .. } => false,
         }
     }
 }
@@ -1173,6 +1195,7 @@ mod tests {
                     pid: None,
                     minutes: 1,
                     cpu_percent: 0.0,
+                    localhost_closed: true,
                 },
                 false,
             ),
@@ -1300,6 +1323,14 @@ mod tests {
                 },
                 false,
             ),
+            (
+                Reason::LocalhostNeeded {
+                    why: None,
+                    seen: true,
+                },
+                false,
+            ),
+            (Reason::LocalhostOpenedNotStarted { detail: text() }, false),
         ]
     }
 
@@ -1370,6 +1401,8 @@ mod tests {
             Reason::PullRequestOver => 61,
             Reason::NetworkNeeded { .. } => 62,
             Reason::DomainAllowedNotStarted { .. } => 63,
+            Reason::LocalhostNeeded { .. } => 64,
+            Reason::LocalhostOpenedNotStarted { .. } => 65,
         }
     }
 
@@ -1383,7 +1416,34 @@ mod tests {
         let mut rows: Vec<usize> = table.iter().map(|(r, _)| stopping_row(r)).collect();
         rows.sort_unstable();
         rows.dedup();
-        assert_eq!(rows, (0..=63).collect::<Vec<_>>(), "a row for each reason");
+        assert_eq!(rows, (0..=65).collect::<Vec<_>>(), "a row for each reason");
+    }
+
+    /// The stall of a step with localhost closed says so, and one saved before, or with it open,
+    /// reads as it always did.
+    #[test]
+    fn a_stall_says_localhost_is_closed_only_when_it_is() {
+        let stalled = |localhost_closed| Reason::Stalled {
+            command: Some("next build".into()),
+            pid: Some(7),
+            minutes: 10,
+            cpu_percent: 0.0,
+            localhost_closed,
+        };
+        let plain = serde_json::json!({
+            "code": "stalled", "command": "next build", "pid": 7, "minutes": 10, "cpuPercent": 0.0,
+        });
+        assert_eq!(serde_json::to_value(stalled(false)).unwrap(), plain);
+        assert_eq!(
+            serde_json::from_value::<Reason>(plain).unwrap(),
+            stalled(false)
+        );
+        let closed = serde_json::to_value(stalled(true)).unwrap();
+        assert_eq!(closed["localhostClosed"], true);
+        assert_eq!(
+            serde_json::from_value::<Reason>(closed).unwrap(),
+            stalled(true)
+        );
     }
 
     #[test]

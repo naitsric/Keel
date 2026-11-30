@@ -175,6 +175,7 @@ impl Inner {
             commands: None,
             put_off: None,
             allowed: None,
+            localhost_opened: false,
         };
         let resume = Resume {
             session: attempt.session_id.clone(),

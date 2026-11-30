@@ -20,6 +20,37 @@ describe("a check whose tests were refused localhost", () => {
   });
 });
 
+describe("a stalled step with localhost closed", () => {
+  const stalled = { code: "stalled", command: "pnpm next build", minutes: 10, cpuPercent: 0 };
+  const closed = { ...stalled, localhostClosed: true };
+
+  it("says the command may be waiting for a local port, and how to open it, in both languages", () => {
+    expect(reasonText(t("en"), closed)).toBe(`No progress for 10 min. It's running “pnpm next build” at 0% CPU. This step has localhost closed, so the command may be waiting for a local port, though Keel can't tell. If it needs one, turn on “${i18next.t("settings.localhost", { lng: "en" })}” in the project's settings, then stop this step and try it again.`);
+    expect(reasonText(t("es"), closed)).toBe(`Sin avances desde hace 10 min. Está corriendo «pnpm next build» con 0% de CPU. Este paso tiene localhost cerrado, así que puede que el comando esté esperando un puerto local, aunque Keel no puede saberlo. Si lo necesita, activa «${i18next.t("settings.localhost", { lng: "es" })}» en los ajustes del proyecto, detén este paso y vuelve a intentarlo.`);
+  });
+
+  it("says nothing of localhost when it isn't closed", () => {
+    for (const language of ["en", "es"]) {
+      expect(reasonText(t(language), stalled)).not.toContain("localhost");
+      expect(reasonText(t(language), { ...stalled, localhostClosed: false })).not.toContain("localhost");
+    }
+  });
+});
+
+describe("a step waiting for localhost", () => {
+  it("says what it needs, in both languages", () => {
+    const waiting = { code: "localhostNeeded", why: "to build", seen: true };
+    expect(reasonText(t("en"), waiting)).toBe("It needs localhost, which the project keeps closed.");
+    expect(reasonText(t("es"), waiting)).toBe("Necesita localhost, que el proyecto tiene cerrado.");
+  });
+
+  it("says localhost was opened all the same when the step couldn't be started over", () => {
+    const refused = { code: "blocked", reason: { code: "localhostOpenedNotStarted", detail: "boom" }, detail: null };
+    expect(errorText(t("en"), refused)).toBe("The project now has localhost open, but the step couldn't be started over: boom. It still waits here: choose “Open” again to start it over, or close localhost in the project's settings.");
+    expect(errorText(t("es"), refused)).toBe("El proyecto ya tiene localhost abierto, pero no se pudo volver a empezar el paso: boom. Sigue esperando aquí: elige «Abrir» otra vez para repetirlo, o cierra localhost en los ajustes del proyecto.");
+  });
+});
+
 describe("a failed check Keel didn't send back to the builder by itself", () => {
   it("says how many times it failed and that Keel already sent it back, in both languages", () => {
     const atTheLimit = { code: "checkFailed", exitCode: 2, failedTimes: 3 };

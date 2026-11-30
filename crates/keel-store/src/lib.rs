@@ -1339,6 +1339,9 @@ pub struct Retry<'a> {
     /// For `networkAllowed`, when the retried attempt waited for domains and a person allowed
     /// them: written with the attempt that repeats it, so it's only there once that one is.
     pub allowed: Option<&'a serde_json::Value>,
+    /// For `localhostAllowed`, when the retried attempt waited for localhost and a person opened
+    /// it.
+    pub localhost_opened: bool,
 }
 
 /// A retry with the project's current commands: the run's steps with them, and what changed.
@@ -2423,6 +2426,19 @@ impl Store {
         Ok(())
     }
 
+    /// Opens localhost to the project's check and builder, as the person does from a step that
+    /// waits for it. Only that setting is written, so nothing saved meanwhile is lost.
+    pub fn open_localhost(&self, project_id: &str) -> Result<()> {
+        let changed = self.lock().execute(
+            "update project set allow_localhost = 1 where id = ?1",
+            params![project_id],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("project {project_id}")));
+        }
+        Ok(())
+    }
+
     /// The offline variables freed by domains the project allows now: see `allow_domains`. One it
     /// no longer allows frees nothing, and what it freed is forgotten as it's taken away: see
     /// `forget_freed`.
@@ -3142,6 +3158,9 @@ impl Store {
         }
         if let Some(domains) = retry.allowed {
             event("networkAllowed", domains)?;
+        }
+        if retry.localhost_opened {
+            event("localhostAllowed", &serde_json::json!({}))?;
         }
         if let Some(commands) = retry.commands {
             tx.execute(
@@ -6066,6 +6085,7 @@ mod tests {
             }),
             put_off: Some(&put_off),
             allowed: None,
+            localhost_opened: false,
         };
         let setup = || NewAttempt {
             kind: "setup".into(),
@@ -6148,6 +6168,7 @@ mod tests {
             commands: None,
             put_off: None,
             allowed: None,
+            localhost_opened: false,
         };
         let again = NewAttempt {
             number: 2,

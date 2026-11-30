@@ -876,11 +876,19 @@ fn a_quiet_idle_step_is_reported_as_stalled_and_never_killed_on_its_own() {
     });
     let run = h.start(ToolProfile::Build);
     let a = h.wait_for(&run, &[AttemptState::Stalled]);
-    let Reason::Stalled { command, pid, .. } = reason(&a) else {
+    let Reason::Stalled {
+        command,
+        pid,
+        localhost_closed,
+        ..
+    } = reason(&a)
+    else {
         panic!("wrong reason")
     };
     assert_eq!(command.as_deref(), Some("sleep 2345"));
     assert!(pid.is_some());
+    // The project keeps localhost closed, which the command may be waiting for.
+    assert!(localhost_closed);
 
     // It stays stalled, with the process alive, until a person chooses.
     std::thread::sleep(Duration::from_millis(400));
@@ -893,6 +901,36 @@ fn a_quiet_idle_step_is_reported_as_stalled_and_never_killed_on_its_own() {
     assert!(kinds.iter().any(|k| k == "stalled"));
     assert!(kinds.iter().any(|k| k == "commandKilled"));
     assert!(kinds.iter().any(|k| k == "stallCleared"));
+}
+
+#[test]
+fn a_stall_with_localhost_open_says_nothing_of_it() {
+    keel_harness::needs!(sandbox, ps);
+    let body = format!(
+        "cat > /dev/null\n{}\nsleep 2346\n{OK_RESULT}",
+        init(BUILD_TOOLS, "none")
+    );
+    let h = harness_with(&body, LOGGED_IN, "2.1.318", |c| {
+        c.stall_after = Duration::from_millis(300)
+    });
+    let open = keel_store::ProjectSettings {
+        allow_localhost: true,
+        ..Default::default()
+    };
+    h.engine.update_project(&h.project_id, &open).unwrap();
+    let run = h.start(ToolProfile::Build);
+
+    let a = h.wait_for(&run, &[AttemptState::Stalled]);
+
+    let Reason::Stalled {
+        localhost_closed, ..
+    } = reason(&a)
+    else {
+        panic!("wrong reason")
+    };
+    assert!(!localhost_closed);
+    h.engine.stop(&a.id).unwrap();
+    h.wait_for(&run, &[AttemptState::Stopped, AttemptState::Succeeded]);
 }
 
 /// A fake whose only output after init is a `tool_progress` heartbeat every second, as Claude

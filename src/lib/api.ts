@@ -51,6 +51,9 @@ export interface NeededDomain {
 /** What a person says to a step waiting for a domain. */
 export type NetworkAnswer = "allow" | "goWithout" | "stop";
 
+/** What a person says to a step waiting for localhost. */
+export type LocalhostAnswer = "open" | "goWithout" | "stop";
+
 export interface AuthStatus {
   loggedIn: boolean;
   method: string | null;
@@ -933,6 +936,7 @@ export const api = {
   workflowDraftDiscard: (projectId: string, draftId: string) => invoke<void>("workflow_draft_discard", { projectId, draftId }),
   reworkLimitAnswer: (attemptId: string, anotherRound: boolean) => invoke<void>("rework_limit_answer", { attemptId, anotherRound }),
   networkAnswer: (attemptId: string, answer: NetworkAnswer) => invoke<void>("network_answer", { attemptId, answer }),
+  localhostAnswer: (attemptId: string, answer: LocalhostAnswer) => invoke<void>("localhost_answer", { attemptId, answer }),
   runAttempts: (runId: string) => invoke<Attempt[]>("run_attempts", { runId }),
   projectUpdate: (projectId: string, settings: ProjectSettings) => invoke<Project>("project_update", { projectId, settings }),
   githubStatus: (projectId: string, account: string | null) => invoke<GithubStatus>("github_status", { projectId, account }),

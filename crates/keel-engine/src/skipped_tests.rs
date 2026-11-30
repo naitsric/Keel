@@ -120,7 +120,7 @@ impl Tally {
 }
 
 /// The line without the codes that colour it in a terminal.
-fn without_colours(line: &str) -> Cow<'_, str> {
+pub(crate) fn without_colours(line: &str) -> Cow<'_, str> {
     if !line.contains('\u{1b}') {
         return Cow::Borrowed(line);
     }

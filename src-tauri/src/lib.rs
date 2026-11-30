@@ -15,9 +15,10 @@ use keel_core::{
 };
 use keel_engine::{
     AddedProject, Answer, Board, BrainView, CiGap, CommandChange, Config, ContractEdit, Engine,
-    Error as EngineError, GithubStatus, IssueWatch, JointChangeView, NetworkAnswer, NoticeSettings,
-    Preflight, ProjectProposalReview, ProjectSetup, RawCheck, RetryOptions, RunJoint, StartRun,
-    Workflow, WorkflowDraft, request_from_issue, title_from_issue,
+    Error as EngineError, GithubStatus, IssueWatch, JointChangeView, LocalhostAnswer,
+    NetworkAnswer, NoticeSettings, Preflight, ProjectProposalReview, ProjectSetup, RawCheck,
+    RetryOptions, RunJoint, StartRun, Workflow, WorkflowDraft, request_from_issue,
+    title_from_issue,
 };
 use keel_harness::Tools;
 use keel_harness::github::{Account, Issue};
@@ -751,6 +752,16 @@ fn network_answer(
     Ok(state.engine.answer_network(&attempt_id, answer)?)
 }
 
+/// What the person says to a step waiting to know whether the project opens localhost.
+#[tauri::command(async)]
+fn localhost_answer(
+    state: State<'_, AppState>,
+    attempt_id: String,
+    answer: LocalhostAnswer,
+) -> CommandResult<()> {
+    Ok(state.engine.answer_localhost(&attempt_id, answer)?)
+}
+
 #[tauri::command(async)]
 fn approval_send_back(
     state: State<'_, AppState>,
@@ -1230,6 +1241,7 @@ pub fn run() {
             project_proposal_discard,
             rework_limit_answer,
             network_answer,
+            localhost_answer,
             run_attempts,
             project_update,
             github_status,

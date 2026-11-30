@@ -13,10 +13,12 @@ export function reasonText(t: TFunction, reason: Reason): string {
       return data.resetsAt
         ? t("reasons.rateLimitedUntil", { date: formatDateTime(new Date(data.resetsAt * 1000).toISOString()) })
         : t("reasons.rateLimited");
-    case "stalled":
-      return data.command
-        ? t("reasons.stalled", { minutes: data.minutes, command: data.command, cpu: Math.round(data.cpuPercent ?? 0) })
-        : t("reasons.stalledModel", { minutes: data.minutes });
+    case "stalled": {
+      if (!data.command) return t("reasons.stalledModel", { minutes: data.minutes });
+      const stalled = t("reasons.stalled", { minutes: data.minutes, command: data.command, cpu: Math.round(data.cpuPercent ?? 0) });
+      // A hint and no more: macOS leaves no trace of a port it refused.
+      return data.localhostClosed === true ? `${stalled} ${t("reasons.stalledLocalhost", { setting: t("settings.localhost") })}` : stalled;
+    }
     case "unexpectedTools":
       return t("reasons.unexpectedTools", { expected: (data.expected ?? []).join(", "), found: (data.found ?? []).join(", ") });
     case "deliveryFailed": {
