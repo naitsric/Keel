@@ -1107,6 +1107,10 @@ pub fn run() {
             log.write(&format!("Keel {version} started{branch}"));
             let handle = app.handle().clone();
             let mut config = Config::new(data_dir.clone());
+            // Each run's builder gets a temporary folder of its own, named as this Keel's folder
+            // in the home is, so a branch build's are apart from the installed Keel's.
+            let folder = launch::home_folder(launch::BRANCH_BUILD).trim_start_matches('.');
+            config.temp_dir = Some(keel_engine::temp_folder(folder));
             // No spaces, and macOS doesn't clear it on its own.
             if let Some(home) = std::env::var_os("HOME") {
                 let keel =

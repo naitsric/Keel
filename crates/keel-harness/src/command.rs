@@ -94,6 +94,14 @@ pub struct StepCommand {
 /// Where `claude` looks for `env_file`.
 const ENV_FILE: &str = "CLAUDE_ENV_FILE";
 
+/// Where `claude` keeps its temporary files, in place of `/tmp`. It makes a folder named after
+/// the user in it, `claude-<uid>`, which is the `TMPDIR` of every Bash command and the only
+/// temporary folder its sandbox lets them write in. Two things make it give them `/tmp/claude-<uid>`
+/// instead, which every session of the user shares, as seen with 2.1.332: a folder the sandbox
+/// keeps from being read, such as one in the home folder, and then they can't print either, and a
+/// path longer than 33 bytes, which it finds too long for the sockets tools put in `TMPDIR`.
+pub const TEMP_DIR: &str = "CLAUDE_CODE_TMPDIR";
+
 impl StepCommand {
     /// The arguments, kept apart from process setup so tests can read them.
     pub fn args(&self, step: &StepSpec) -> Vec<String> {

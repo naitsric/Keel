@@ -102,6 +102,7 @@ fn world(files: &[(&str, &str)]) -> World {
     let mut config = Config::new(dir.path().join("data"));
     config.tick = Duration::from_millis(20);
     config.keep_awake = false;
+    config.temp_dir = Some(dir.path().join("temp"));
     let engine = Engine::new(store.clone(), config, Tools::from_dirs(&dirs), |_| {});
     World {
         dir,
@@ -736,4 +737,84 @@ fn inside_a_check_a_command_that_needs_a_download_fails_in_seconds() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Claude Code gives every session of a user the same `$TMPDIR`, and builders asked for the same
+/// thing pick the same names in it: four runs at once each wrote their build's log to the same
+/// file, and read lines of the others'. Each run's builder is told to keep its temporary files in
+/// a folder of the run's own, which every step of the run finds again and which goes when the run
+/// ends.
+#[test]
+fn each_runs_builder_keeps_its_temporary_files_in_a_folder_of_the_runs_own() {
+    keel_harness::needs!(sandbox);
+    let w = world(&[]);
+    let id = w.add();
+    let temp = w.dir.path().join("temp");
+    // What `claude` is told, which its Bash commands get as `TMPDIR` with a folder of its own.
+    const TOLD: &str = "echo \"temp=$CLAUDE_CODE_TMPDIR\"";
+    let workflow = || {
+        vec![
+            agent("builder"),
+            agent("fixer"),
+            WorkflowStep::Approval { id: "human".into() },
+        ]
+    };
+    let told = |run: &str| {
+        assert_eq!(w.wait_done(run, "fixer").state, "succeeded");
+        said(&w.bash("new"), "temp").to_owned()
+    };
+
+    let first = w.run(&id, TOLD, workflow());
+    let one = PathBuf::from(told(&first));
+    let second = w.run(&id, TOLD, workflow());
+    let other = PathBuf::from(told(&second));
+    // Named after the start of the run's id: Claude Code only gives the commands a short path.
+    let short = |run: &str| run.replace('-', "")[..12].to_owned();
+    assert_eq!(one, temp.join(short(&first)));
+    assert_eq!(other, temp.join(short(&second)));
+    for folder in [&one, &other] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+    }
+    // What a step left there, the run's next step finds: the folder is the run's, not the step's.
+    let started = |run: &str, step: &str| {
+        let attempt = w.wait_done(run, step);
+        let events = w.store.events(&attempt.id, 0).unwrap();
+        let event = events.iter().find(|event| event.kind == "started").unwrap();
+        event.data["temp"].as_str().map(str::to_owned)
+    };
+    assert_eq!(started(&first, "builder"), started(&first, "fixer"));
+    assert_eq!(started(&first, "builder").as_deref(), one.to_str());
+
+    // A run that ends takes its folder with it, and leaves the other run's alone.
+    std::fs::create_dir_all(one.join("claude-501/main/node_modules")).unwrap();
+    std::fs::write(other.join("build-main.log"), "the other run's\n").unwrap();
+    let human = w.wait_done(&first, "human");
+    w.engine.answer_approval(&human.id, false, "no").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while one.exists() || std::fs::read_dir(&temp).unwrap().count() != 1 {
+        assert!(Instant::now() < deadline, "the folder never went");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read_to_string(other.join("build-main.log")).unwrap(),
+        "the other run's\n"
+    );
+}
+
+/// A step that only reads runs no commands, so it has nothing to keep and gets no folder.
+#[test]
+fn a_step_that_only_reads_gets_no_temporary_folder() {
+    keel_harness::needs!(sandbox);
+    let w = world(&[]);
+    let id = w.add();
+    let mut reader = agent("reader");
+    if let WorkflowStep::Agent(spec) = &mut reader {
+        spec.tools = ToolProfile::ReadOnly;
+    }
+    let run = w.run(&id, "echo \"temp=[$CLAUDE_CODE_TMPDIR]\"", vec![reader]);
+    assert_eq!(w.wait_done(&run, "reader").state, "succeeded");
+    assert_eq!(said(&w.bash("new"), "temp"), "[]");
+    assert!(!w.dir.path().join("temp").exists());
 }
